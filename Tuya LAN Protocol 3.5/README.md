@@ -17,8 +17,8 @@ The hub cannot, directly. That is the problem this solves.
 | `tuyaGcm.groovy` | Working, tested | AES-GCM built from `AES/ECB/NoPadding` alone, because the sandbox refuses `GCMParameterSpec`. Not Tuya-specific — any driver needing GCM can use it. |
 | `tuyaProtocol35.groovy` | Working, tested | The "6699" frame format, the session-key derivation and the three-frame handshake. |
 | `ExampleDriver.groovy` | Skeleton | A driver that connects, handshakes, reads status and closes. Shows the socket flow; does not map data points. |
-| `test/RunVectors.groovy` | Test | 313 known-answer cases, plus the fast GHASH checked against the plain one. |
-| `test/RunProtocol.groovy` | Test | Frames checked byte-for-byte against an independent Python implementation. |
+| `test/RunVectors.groovy` | Test | 353 known-answer cases (AES-128, -192 and -256), malformed-input and tamper checks, and the fast GHASH checked against the plain one. |
+| `test/RunProtocol.groovy` | Test | Frames checked byte-for-byte against an independent Python implementation, plus hostile and broken frames, a split and joined byte stream, and the handshake's own inputs. |
 | `test/Bench.groovy` | Benchmark | Times this against the straightforward implementation. |
 
 ## Why the hub needs a hand-written GCM
@@ -52,12 +52,13 @@ So the counter mode and the GHASH authenticator are written out here by hand.
 ## Using it
 
 ```groovy
-// Build a frame. The IV must be 12 FRESH random bytes every time: a repeated IV
-// under one key breaks GCM outright.
-byte[] frame = packFrame(key, seqno, cmd, payload, iv)
+// Build a frame. This picks a fresh secure random IV itself.
+byte[] frame = packFrame(key, seqno, cmd, payload)
 
-// Read one. Returns [seqno, cmd, retcode, payload], or null if it does not authenticate.
-List got = unpackFrame(key, bytes)
+// The socket hands you hex in chunks that ignore frame boundaries. Keep a buffer,
+// and let splitFrames cut the whole frames off the front of it.
+List split = splitFrames(buffer)        // [frames, tail], or null: drop the connection
+List got = unpackFrame(key, frame)      // [seqno, cmd, retcode, payload], or null
 
 // The handshake, in three frames.
 byte[] remoteNonce = sessionStepTwoRemoteNonce(localKey, localNonce, stepTwoPayload)
@@ -67,6 +68,32 @@ byte[] stepThree   = sessionStepThreePayload(localKey, remoteNonce)
 
 `unpackFrame` returning `null` means the bytes did not come from something holding the
 key. Treat it as a failure. Do not treat it as an empty reading.
+
+### The rules the libraries enforce
+
+| Input | Rule |
+| --- | --- |
+| GCM key | 16, 24 or 32 bytes; a Tuya local or session key exactly 16 |
+| GCM IV | exactly 12 bytes |
+| GCM tag | exactly 16 bytes; no truncated tags |
+| Handshake nonces | exactly 16 bytes each; a step 2 reply exactly 48 bytes |
+| A frame | at most 64 KB, its length field checked before anything is allocated, the right prefix and suffix, and nothing after it |
+
+A caller's own mistake (a wrong-sized key, a null payload) throws
+`IllegalArgumentException`. Anything that came off the wire and is the wrong shape gives
+`null` instead, because a malformed frame is a rejected frame, not a crash. A reply too
+short to hold a return code has a `retcode` of `null`, not 0, so it never reads as success.
+
+`packFrame(key, seqno, cmd, payload, iv)` still exists, so tests can pin the IV. If you
+call it yourself, the IV is your responsibility: a repeated IV under one key breaks GCM.
+IVs come from `SecureRandom`, which the hub's sandbox allows (checked on a C-8, platform
+2.5.3.149, December 2026). There is no fallback: if it fails, nothing is sent. Random
+96-bit IVs stay safe for about four billion frames under one key; a driver polling every
+five minutes uses the long-term key three times a poll, under a million times a year.
+
+**Breaking changes, December 2026:** the checks above, a `null` retcode where it used to
+be 0, and `unpackFrame` now refusing a frame with extra bytes after it (cut the stream up
+with `splitFrames` first).
 
 Read `ExampleDriver.groovy` for the whole flow over an asynchronous socket.
 
@@ -99,7 +126,7 @@ of not lying about the state of the device, and it is worth paying.
 ## Testing
 
 ```
-groovy test/RunVectors.groovy      # 313 known-answer cases
+groovy test/RunVectors.groovy      # 353 known-answer cases and the input checks
 groovy test/RunProtocol.groovy     # framing against an independent implementation
 groovy test/Bench.groovy ../path/to/older.groovy
 ```
@@ -144,11 +171,13 @@ the penalty to the other end of the table rather than to another size.
 
 ## Honest limits
 
-- **This is hand-rolled cryptography.** It matches its reference on 313 vectors and works
+- **This is hand-rolled cryptography.** It matches its reference on 353 vectors and works
   against real devices, but it has not been independently reviewed. It exists so a hub can
   talk to a plug on your own network. Do not use it to protect anything that matters.
-- **The tag comparison is constant-time; the rest is not** audited for side channels, and
-  a Groovy interpreter on a shared hub is not an environment where that could be promised.
+- **Nothing here is proven constant-time.** The tag and HMAC comparisons look at every
+  byte rather than stopping at the first difference, but that is not a guarantee in a
+  Groovy interpreter, and the GHASH table lookups have not been assessed for timing leaks.
+  No certification of any kind is claimed.
 - **The libraries are a transport layer, not a driver.** Device behaviour, data point
   mapping and Hubitat capabilities are still yours to write.
 - **Tested against the 3.5 devices to hand** — a kettle and a pool heat pump. Other

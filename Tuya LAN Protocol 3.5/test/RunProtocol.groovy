@@ -104,6 +104,142 @@ v.frames.each { f ->
     rejected ? pass++ : fail++
 }
 
+// --- hostile and broken input: refused, never a crash or a big allocation ---
+def check = { String what, boolean ok ->
+    report(what, ok)
+    ok ? pass++ : fail++
+}
+def throwsIllegal = { Closure c ->
+    try { c(); return false } catch (IllegalArgumentException ignored) { return true }
+}
+// Returns true when the closure neither throws nor returns anything but null.
+def refusedQuietly = { Closure c ->
+    try { return c() == null } catch (Throwable t) { println "        threw ${t}"; return false }
+}
+def withLength = { byte[] frame, long length ->
+    byte[] c = frame.clone()
+    byte[] l = tuya.be32(length)
+    for (int i = 0; i < 4; i++) { c[14 + i] = l[i] }
+    c
+}
+
+def big = v.frames.find { it.cmd == 13 }
+byte[] fKey = hex(big.key)
+byte[] good = hex(big.frame)
+
+[0xFFFFFFFFL, 0x80000000L, 0x7FFFFFFFL, 27L, 0L].each { long len ->
+    check("length field 0x${Long.toHexString(len)} is refused",
+          refusedQuietly { tuya.unpackFrame(fKey, withLength(good, len)) })
+}
+boolean everyCut = true
+for (int cut = 0; cut < good.length; cut++) {
+    if (!refusedQuietly { tuya.unpackFrame(fKey, tuya.slice(good, 0, cut)) }) { everyCut = false }
+}
+check("a frame cut short at every one of its ${good.length} positions is refused", everyCut)
+check('a frame with one trailing byte is refused',
+      refusedQuietly { tuya.unpackFrame(fKey, tuya.concat([good, [0x00] as byte[]])) })
+byte[] badSuffix = good.clone(); badSuffix[good.length - 1] = (byte) 0x67
+check('a frame with a wrong suffix is refused', refusedQuietly { tuya.unpackFrame(fKey, badSuffix) })
+byte[] badPrefix = good.clone(); badPrefix[2] = (byte) 0x67
+check('a frame with a wrong prefix is refused', refusedQuietly { tuya.unpackFrame(fKey, badPrefix) })
+check('a null frame is refused', refusedQuietly { tuya.unpackFrame(fKey, null) })
+byte[] huge = new byte[tuya.TUYA_MAX_FRAME + 1]
+check('a frame over the size cap is refused', refusedQuietly { tuya.unpackFrame(fKey, huge) })
+
+// A reply with no room for a return code must not read as success.
+def empty = v.frames.find { hex(it.payload).length == 0 }
+List noRc = tuya.unpackFrame(hex(empty.key), hex(empty.frame))
+check('a frame too short to hold a return code gives a null retcode, not 0',
+      noRc != null && noRc[2] == null)
+
+// --- outbound limits ---
+check('packFrame refuses seqno -1', throwsIllegal { tuya.packFrame(fKey, -1L, 13, new byte[1], new byte[12]) })
+check('packFrame refuses seqno 2^32', throwsIllegal { tuya.packFrame(fKey, 0x100000000L, 13, new byte[1], new byte[12]) })
+check('packFrame refuses a negative cmd', throwsIllegal { tuya.packFrame(fKey, 1L, -1, new byte[1], new byte[12]) })
+check('packFrame refuses a null payload', throwsIllegal { tuya.packFrame(fKey, 1L, 13, null, new byte[12]) })
+check('packFrame refuses an 11-byte IV', throwsIllegal { tuya.packFrame(fKey, 1L, 13, new byte[1], new byte[11]) })
+check('packFrame refuses a payload over the size cap',
+      throwsIllegal { tuya.packFrame(fKey, 1L, 13, new byte[tuya.TUYA_MAX_FRAME], new byte[12]) })
+check('the largest allowed frame is built',
+      tuya.packFrame(fKey, 1L, 13, new byte[tuya.TUYA_MAX_FRAME - 50], new byte[12]).length == tuya.TUYA_MAX_FRAME)
+
+// --- secure IVs ---
+// A finite check like this catches a constant or repeated IV, not weak randomness.
+byte[] a = tuya.packFrame(fKey, 1L, 13, hex(big.payload))
+byte[] b = tuya.packFrame(fKey, 1L, 13, hex(big.payload))
+check('the IV-generating packFrame gives a different IV each call and both unpack',
+      toHex(tuya.slice(a, 18, 12)) != toHex(tuya.slice(b, 18, 12)) &&
+      tuya.unpackFrame(fKey, a) != null && tuya.unpackFrame(fKey, b) != null)
+Set seen = new HashSet()
+for (int i = 0; i < 2000; i++) { seen << toHex(tuya.tuyaRandomBytes(12)) }
+check('2000 generated IVs are all different', seen.size() == 2000)
+check('tuyaRandomBytes refuses a size of 0', throwsIllegal { tuya.tuyaRandomBytes(0) })
+
+// --- the stream: TCP splits and joins frames as it likes ---
+byte[] f1 = hex(v.frames[0].frame)
+byte[] f2 = hex(v.frames[1].frame)
+byte[] f3 = hex(v.frames[2].frame)
+byte[] three = tuya.concat([f1, f2, f3])
+
+List all = tuya.splitFrames(three)
+check('three frames arriving together come out as three whole frames',
+      all != null && all[0].size() == 3 && ((byte[]) all[1]).length == 0 &&
+      toHex((byte[]) all[0][0]) == toHex(f1) && toHex((byte[]) all[0][2]) == toHex(f3))
+
+// Feed the three frames in two chunks, split at every possible byte.
+boolean everySplit = true
+for (int cut = 0; cut <= three.length; cut++) {
+    List firstPart = tuya.splitFrames(tuya.slice(three, 0, cut))
+    if (firstPart == null) { everySplit = false; break }
+    byte[] rest = tuya.concat([(byte[]) firstPart[1], tuya.slice(three, cut, three.length - cut)])
+    List secondPart = tuya.splitFrames(rest)
+    if (secondPart == null || firstPart[0].size() + secondPart[0].size() != 3 ||
+        ((byte[]) secondPart[1]).length != 0) { everySplit = false; break }
+}
+check("three frames split at every one of ${three.length + 1} byte positions reassemble", everySplit)
+
+List partial = tuya.splitFrames(tuya.slice(f3, 0, 40))
+check('a partial frame is kept as the tail, not dropped',
+      partial != null && partial[0].isEmpty() && ((byte[]) partial[1]).length == 40)
+check('garbage in front of a frame drops the stream',
+      tuya.splitFrames(tuya.concat([[0x01, 0x02] as byte[], f1])) == null)
+check('a wrong first prefix byte is caught before the header is complete',
+      tuya.splitFrames([0x00, 0x01] as byte[]) == null)
+check('an impossible length drops the stream, without waiting for 4 GB',
+      tuya.splitFrames(tuya.slice(withLength(f3, 0xFFFFFFFFL), 0, 18)) == null)
+check('a length over the size cap drops the stream',
+      tuya.splitFrames(tuya.slice(withLength(f3, (long) tuya.TUYA_MAX_FRAME), 0, 18)) == null)
+byte[] f1BadSuffix = f1.clone(); f1BadSuffix[f1.length - 2] = (byte) 0x00
+check('a frame with a wrong suffix drops the stream', tuya.splitFrames(f1BadSuffix) == null)
+
+// --- the handshake's own inputs ---
+check('deriveSessionKey refuses a 15-byte local nonce',
+      throwsIllegal { tuya.deriveSessionKey(localKey, new byte[15], remoteNonce) })
+check('deriveSessionKey refuses a 17-byte remote nonce',
+      throwsIllegal { tuya.deriveSessionKey(localKey, localNonce, new byte[17]) })
+check('deriveSessionKey refuses a 15-byte local key',
+      throwsIllegal { tuya.deriveSessionKey(new byte[15], localNonce, remoteNonce) })
+check('step 3 refuses a 15-byte remote nonce',
+      throwsIllegal { tuya.sessionStepThreePayload(localKey, new byte[15]) })
+byte[] step2 = hex(v.stepTwoPayload)
+check('a 47-byte step 2 reply is refused',
+      tuya.sessionStepTwoRemoteNonce(localKey, localNonce, tuya.slice(step2, 0, 47)) == null)
+check('a 49-byte step 2 reply is refused',
+      tuya.sessionStepTwoRemoteNonce(localKey, localNonce, tuya.concat([step2, [0x00] as byte[]])) == null)
+check('step 2 refuses a 17-byte local nonce',
+      throwsIllegal { tuya.sessionStepTwoRemoteNonce(localKey, new byte[17], step2) })
+
+// --- the hub driver carries a copy of both libraries; it must be the same code ---
+// TuyaLanDevice.groovy inlines the libraries so it installs as one file. If the copy
+// drifts, these tests stop describing what runs on the hub.
+String driver = new File('TuyaLanDevice.groovy').text.replace('\r\n', '\n')
+['tuyaGcm.groovy', 'tuyaProtocol35.groovy'].each { String lib ->
+    String body = new File(lib).text.replace('\r\n', '\n')
+            .replaceFirst(/(?s)^library\s*\(.*?\)\s*/, '')
+            .readLines().findAll { !it.trim().startsWith('import ') }.join('\n').trim()
+    check("TuyaLanDevice.groovy carries ${lib} unchanged", driver.contains(body))
+}
+
 println ''
 println "TOTAL: ${pass} passed, ${fail} failed"
 System.exit(fail == 0 ? 0 : 1)

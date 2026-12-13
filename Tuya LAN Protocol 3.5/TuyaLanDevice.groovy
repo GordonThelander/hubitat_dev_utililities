@@ -11,6 +11,7 @@
 import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
 import java.security.MessageDigest
+import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
 
@@ -77,6 +78,7 @@ void releaseSocket() {
     try { interfaces.rawSocket.close() } catch (ignored) { }
     state.stage = 'idle'
     state.sessionKey = null
+    state.rxBuffer = ''
     if (logEnable) { log.debug 'Tuya LAN: socket released' }
 }
 
@@ -84,6 +86,9 @@ void connect() {
     try {
         interfaces.rawSocket.close()
     } catch (ignored) { }
+    // A new connection starts a new byte stream: a half frame left from the last one
+    // would make the first reply on this one look corrupt.
+    state.rxBuffer = ''
     try {
         interfaces.rawSocket.connect(deviceIp, 6668, byteInterface: true)
         startSession()
@@ -101,6 +106,7 @@ void socketStatus(String message) {
         // Without this the session looked valid forever and every poll wrote into
         // a closed socket.
         state.sessionKey = null
+        state.rxBuffer = ''
     }
 }
 
@@ -148,7 +154,7 @@ void setDataPoint(String dp, String value) {
 void startSession() {
     state.seqno = 0
     state.sessionKey = null
-    state.localNonce = toHex(randomBytes(16))
+    state.localNonce = toHex(tuyaRandomBytes(16))
     state.stage = 'negotiating'
     // step 1: our nonce, under the device's own local key
     sendRaw(keyBytes(), 0x03, fromHex(state.localNonce))
@@ -199,26 +205,33 @@ void send(int cmd, String json) {
 
 void sendRaw(byte[] key, int cmd, byte[] payload) {
     state.seqno = (state.seqno ?: 0) + 1
-    byte[] frame = packFrame(key, state.seqno as long, cmd, payload, randomBytes(12))
+    byte[] frame = packFrame(key, state.seqno as long, cmd, payload)   // fresh secure IV
     if (logEnable) { log.debug "Tuya LAN tx cmd=${cmd} seq=${state.seqno} ${frame.length} bytes" }
     interfaces.rawSocket.sendMessage(toHex(frame))
 }
 
+// Frames may arrive split or joined together. splitFrames takes the whole ones off the
+// front and keeps the rest, which can never grow past one frame's worth. Anything that
+// is not a valid frame stream drops the connection; the next refresh starts clean.
 void parse(String hexMessage) {
-    String buf = (state.rxBuffer ?: '') + hexMessage
-    // frames may arrive split or coalesced; take whole ones from the front
-    while (true) {
-        int start = buf.indexOf('00006699')
-        if (start < 0 || buf.length() - start < 44) { break }
-        byte[] head = fromHex(buf.substring(start, start + 36))
-        long length = readBe32(head, 14)
-        int frameChars = (18 + (int) length + 4) * 2
-        if (buf.length() - start < frameChars) { break }
-        byte[] frame = fromHex(buf.substring(start, start + frameChars))
-        buf = buf.substring(start + frameChars)
-        handleFrame(frame)
+    String hex = (state.rxBuffer ?: '') + (hexMessage ?: '')
+    if (!(hex ==~ /(?:[0-9a-fA-F]{2})*/)) {
+        dropStream('the socket delivered data that is not hex')
+        return
     }
-    state.rxBuffer = buf
+    List split = splitFrames(fromHex(hex))
+    if (split == null) {
+        dropStream('the device sent data that is not a valid protocol 3.5 frame')
+        return
+    }
+    state.rxBuffer = toHex((byte[]) split[1])
+    for (Object frame : (List) split[0]) { handleFrame((byte[]) frame) }
+}
+
+void dropStream(String why) {
+    log.warn "Tuya LAN: ${why}, so the connection was dropped"
+    releaseSocket()
+    sendEvent(name: 'connection', value: 'protocol error')
 }
 
 void handleFrame(byte[] frame) {
@@ -302,18 +315,6 @@ void setHeatingSetpoint(BigDecimal temperature) {
 
 byte[] keyBytes() { return (localKey ?: '').getBytes('ISO-8859-1') }
 
-byte[] randomBytes(int n) {
-    byte[] o = new byte[n]
-    int filled = 0
-    while (filled < n) {
-        String u = UUID.randomUUID().toString().replace('-', '')
-        for (int i = 0; i < 16 && filled < n; i++) {
-            o[filled++] = (byte) Integer.parseInt(u.substring(i * 2, i * 2 + 2), 16)
-        }
-    }
-    return o
-}
-
 String toHex(byte[] b) {
     StringBuilder sb = new StringBuilder()
     for (byte x : b) { sb.append(String.format('%02x', x)) }
@@ -328,27 +329,55 @@ byte[] fromHex(String s) {
     return o
 }
 
-// ===================== AES-GCM, built from AES/ECB =====================
+// ===================== tuyaGcm library, copied unchanged =====================
+// The two libraries are copied in below so the driver installs as one file. Do not edit
+// them here: change tuyaGcm.groovy or tuyaProtocol35.groovy and copy the result in.
+// test/RunProtocol.groovy fails when this copy and the libraries differ.
 
-// AES-GCM built from AES/ECB only, for the Hubitat Groovy sandbox.
-// The sandbox refuses javax.crypto.spec.GCMParameterSpec and Class.forName, but allows
-// javax.crypto.Cipher with "AES/ECB/NoPadding" and javax.crypto.spec.SecretKeySpec
-// (measured on a C-8, platform 2.5.3.149, 11 Dec 2026). So the counter mode and the
-// GHASH authenticator are done here by hand. System.arraycopy is refused by the sandbox
-// as well, so every copy below is an explicit loop.
+// AES-GCM for the Hubitat Groovy sandbox, built from AES/ECB alone.
 //
-// Needed for Tuya LAN protocol 3.5, which wraps every frame in AES-GCM.
+// WHY THIS EXISTS
+// The sandbox allows javax.crypto.Cipher with "AES/ECB/NoPadding" and
+// javax.crypto.spec.SecretKeySpec, but refuses javax.crypto.spec.GCMParameterSpec and
+// Class.forName, so "AES/GCM/NoPadding" cannot be constructed however it is reached.
+// It refuses System.arraycopy as well, which is why every copy below is a written-out
+// loop. Measured on a C-8, platform 2.5.3.149, December 2026.
+//
+// So counter mode and the GHASH authenticator are done here by hand. GCM is not a
+// mysterious primitive: it is AES in counter mode for secrecy, plus a polynomial MAC
+// over GF(2^128) for integrity, and both are reachable from a raw AES block.
+//
+// WHAT IT IS FOR
+// Tuya LAN protocol 3.5 wraps every frame in AES-GCM, so without this a Hubitat driver
+// cannot speak to a current-generation Tuya device at all on the local network. It is
+// not Tuya-specific in itself: anything needing GCM in a driver can use it.
+//
+// CORRECTNESS
+// Checked against 13 hand-picked vectors (the published spec cases and the awkward
+// lengths) and 300 random vectors generated by Python's AESGCM, covering 128- and
+// 256-bit keys, part blocks, empty plaintext and empty AAD, plus 40 AES-192 vectors.
+// Malformed keys, IVs and tags are tested to be refused. The table-driven GHASH is
+// also checked block for block against the plain bit-by-bit implementation kept below.
+// It is hand-rolled cryptography that has not been independently reviewed. Use it to
+// talk to devices on your own network. Do not use it to protect anything that matters.
 
 
 // ---------------------------------------------------------------- AES block
 
-byte[] aesBlock(byte[] key, byte[] block) {
+// One Cipher per call is created by the callers below and passed down. Building a fresh
+// Cipher for every 16-byte block costs about 12.8 us against 0.46 us for a reused one,
+// measured on Groovy 2.4 / Java 8 - a 28-fold difference, and a frame is many blocks.
+Cipher aesCipher(byte[] key) {
     Cipher c = Cipher.getInstance('AES/ECB/NoPadding')
     c.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(key, 'AES'))
-    return c.doFinal(block)
+    return c
 }
 
-// ------------------------------------------------------- GF(2^128) multiply
+byte[] aesBlock(byte[] key, byte[] block) {
+    return aesCipher(key).doFinal(block)
+}
+
+// ------------------------------------------------------- GF(2^128) values
 
 // A 128-bit value is carried as long[2]: [0] is bytes 0..7, [1] is bytes 8..15, both
 // big-endian. Bit i of the GCM bit string is bit (63 - i) of word 0 for i < 64, and
@@ -372,7 +401,10 @@ byte[] blockToBytes(long[] v) {
     return out
 }
 
-// Z = X * Y in GF(2^128) with the GCM reduction polynomial, R = 0xE1 || 0^120.
+// The plain definition: Z = X * Y in GF(2^128), one bit of Y at a time, with the GCM
+// reduction polynomial R = 0xE1 || 0^120. Kept because it is the readable statement of
+// what the table below computes, and the tests check the two against each other.
+// Roughly 54 us per call on Groovy 2.4, which is why it is no longer on the hot path.
 long[] gfMultiply(long[] x, long[] y) {
     long zHi = 0L, zLo = 0L
     long vHi = x[0], vLo = x[1]
@@ -392,23 +424,86 @@ long[] gfMultiply(long[] x, long[] y) {
     return [zHi, zLo] as long[]
 }
 
-// ------------------------------------------------------------------- GHASH
+// ------------------------------------------------- GHASH, four bits at a time
+
+// Reduction contributions for the four bits shifted off the bottom, placed at the top of
+// the 128-bit string. The standard GCM "last 4" table.
+@groovy.transform.Field
+static final int[] LAST4 = [
+    0x0000, 0x1c20, 0x3840, 0x2460, 0x7080, 0x6ca0, 0x48c0, 0x54e0,
+    0xe100, 0xfd20, 0xd940, 0xc560, 0x9180, 0x8da0, 0xa9c0, 0xb5e0
+] as int[]
+
+// Sixteen multiples of H, indexed by a four-bit group: entry i holds i * H. Built once
+// per frame and then reused for every block, which is the whole point - the bit-by-bit
+// multiply above repeats the same work 128 times for every 16 bytes.
+// Returns [HH, HL], each 16 longs.
+List buildGhashTable(byte[] hBytes) {
+    long[] hh = new long[16]
+    long[] hl = new long[16]
+    long[] h = bytesToBlock(hBytes, 0)
+    hh[8] = h[0]
+    hl[8] = h[1]
+    for (int i = 4; i > 0; i = i >> 1) {
+        long carry = (hl[i << 1] & 1L) != 0L ? 0xE100000000000000L : 0L
+        hl[i] = (hl[i << 1] >>> 1) | (hh[i << 1] << 63)
+        hh[i] = (hh[i << 1] >>> 1) ^ carry
+    }
+    for (int i = 2; i <= 8; i = i * 2) {
+        for (int j = 1; j < i; j++) {
+            hh[i + j] = hh[i] ^ hh[j]
+            hl[i + j] = hl[i] ^ hl[j]
+        }
+    }
+    return [hh, hl]
+}
+
+// Z = (Z ^ block) * H, reading the sixteen input bytes as thirty-two four-bit groups.
+long[] ghashMultiply(long[] hh, long[] hl, long zHi, long zLo) {
+    long xHi = zHi
+    long xLo = zLo
+    long rHi = 0L
+    long rLo = 0L
+    for (int i = 15; i >= 0; i--) {
+        int b = (int) (((i < 8 ? (xHi >>> (56 - 8 * i)) : (xLo >>> (56 - 8 * (i - 8))))) & 0xFFL)
+        int lowNibble = b & 0x0F
+        int highNibble = (b >> 4) & 0x0F
+        if (i != 15) {
+            int rem = (int) (rLo & 0x0FL)
+            rLo = (rHi << 60) | (rLo >>> 4)
+            rHi = (rHi >>> 4) ^ (((long) LAST4[rem]) << 48)
+            rHi ^= hh[lowNibble]
+            rLo ^= hl[lowNibble]
+        } else {
+            rHi = hh[lowNibble]
+            rLo = hl[lowNibble]
+        }
+        int rem = (int) (rLo & 0x0FL)
+        rLo = (rHi << 60) | (rLo >>> 4)
+        rHi = (rHi >>> 4) ^ (((long) LAST4[rem]) << 48)
+        rHi ^= hh[highNibble]
+        rLo ^= hl[highNibble]
+    }
+    return [rHi, rLo] as long[]
+}
 
 // Absorbs whole 16-byte blocks; a short final block is zero-padded, as GCM requires.
-long[] ghashBlocks(long[] h, long[] acc, byte[] data) {
-    if (data == null || data.length == 0) return acc
+long[] ghashBlocks(List table, long[] acc, byte[] data) {
+    if (data == null || data.length == 0) { return acc }
+    long[] hh = (long[]) table[0]
+    long[] hl = (long[]) table[1]
     long[] y = acc
-    int full = data.length / 16
+    int full = (int) (data.length / 16)
     for (int b = 0; b < full; b++) {
         long[] blk = bytesToBlock(data, b * 16)
-        y = gfMultiply([y[0] ^ blk[0], y[1] ^ blk[1]] as long[], h)
+        y = ghashMultiply(hh, hl, y[0] ^ blk[0], y[1] ^ blk[1])
     }
     int rest = data.length % 16
     if (rest != 0) {
         byte[] pad = new byte[16]
-        for (int i = 0; i < rest; i++) pad[i] = data[full * 16 + i]
+        for (int i = 0; i < rest; i++) { pad[i] = data[full * 16 + i] }
         long[] blk = bytesToBlock(pad, 0)
-        y = gfMultiply([y[0] ^ blk[0], y[1] ^ blk[1]] as long[], h)
+        y = ghashMultiply(hh, hl, y[0] ^ blk[0], y[1] ^ blk[1])
     }
     return y
 }
@@ -417,22 +512,22 @@ long[] ghashBlocks(long[] h, long[] acc, byte[] data) {
 
 byte[] incr32(byte[] ctr) {
     byte[] out = new byte[16]
-    for (int i = 0; i < 16; i++) out[i] = ctr[i]
+    for (int i = 0; i < 16; i++) { out[i] = ctr[i] }
     for (int i = 15; i >= 12; i--) {
         int v = (out[i] & 0xFF) + 1
         out[i] = (byte) (v & 0xFF)
-        if (v <= 0xFF) break
+        if (v <= 0xFF) { break }
     }
     return out
 }
 
-byte[] gctr(byte[] key, byte[] startCtr, byte[] data) {
-    if (data == null || data.length == 0) return new byte[0]
+byte[] gctr(Cipher cipher, byte[] startCtr, byte[] data) {
+    if (data == null || data.length == 0) { return new byte[0] }
     byte[] out = new byte[data.length]
     byte[] ctr = startCtr
     int done = 0
     while (done < data.length) {
-        byte[] ks = aesBlock(key, ctr)
+        byte[] ks = cipher.doFinal(ctr)
         int n = Math.min(16, data.length - done)
         for (int i = 0; i < n; i++) {
             out[done + i] = (byte) (data[done + i] ^ ks[i])
@@ -445,70 +540,127 @@ byte[] gctr(byte[] key, byte[] startCtr, byte[] data) {
 
 // --------------------------------------------------------------- GCM proper
 
-// 96-bit IV only, which is what Tuya 3.5 uses. Returns [cipherText, 16-byte tag].
-List gcmEncrypt(byte[] key, byte[] iv, byte[] plain, byte[] aad) {
-    byte[] hBytes = aesBlock(key, new byte[16])
-    long[] h = bytesToBlock(hBytes, 0)
-
-    byte[] j0 = new byte[16]
-    for (int i = 0; i < 12; i++) j0[i] = iv[i]
-    j0[15] = (byte) 1
-
-    byte[] cipherText = gctr(key, incr32(j0), plain)
-
-    long[] s = ghashBlocks(h, [0L, 0L] as long[], aad)
-    s = ghashBlocks(h, s, cipherText)
-
+// The length block: AAD bit count then ciphertext bit count, both 64-bit big-endian.
+byte[] lengthBlock(int aadLen, int ctLen) {
     byte[] lengths = new byte[16]
-    long aadBits = ((long) (aad == null ? 0 : aad.length)) * 8L
-    long ctBits = ((long) cipherText.length) * 8L
+    long aadBits = ((long) aadLen) * 8L
+    long ctBits = ((long) ctLen) * 8L
     for (int i = 0; i < 8; i++) {
         lengths[i] = (byte) ((aadBits >>> (56 - 8 * i)) & 0xFF)
         lengths[8 + i] = (byte) ((ctBits >>> (56 - 8 * i)) & 0xFF)
     }
-    s = ghashBlocks(h, s, lengths)
-
-    byte[] tag = gctr(key, j0, blockToBytes(s))
-    return [cipherText, tag]
+    return lengths
 }
 
-// Returns the plaintext, or null when the tag does not verify.
-byte[] gcmDecrypt(byte[] key, byte[] iv, byte[] cipherText, byte[] aad, byte[] tag) {
-    byte[] hBytes = aesBlock(key, new byte[16])
-    long[] h = bytesToBlock(hBytes, 0)
-    byte[] j0 = new byte[16]
-    for (int i = 0; i < 12; i++) j0[i] = iv[i]
-    j0[15] = (byte) 1
-    long[] s = ghashBlocks(h, [0L, 0L] as long[], aad)
-    s = ghashBlocks(h, s, cipherText)
-    byte[] lengths = new byte[16]
-    long aadBits = ((long) (aad == null ? 0 : aad.length)) * 8L
-    long ctBits = ((long) cipherText.length) * 8L
-    for (int i = 0; i < 8; i++) {
-        lengths[i] = (byte) ((aadBits >>> (56 - 8 * i)) & 0xFF)
-        lengths[8 + i] = (byte) ((ctBits >>> (56 - 8 * i)) & 0xFF)
+byte[] ghashTag(Cipher cipher, List table, byte[] j0, byte[] aad, byte[] cipherText) {
+    long[] s = ghashBlocks(table, [0L, 0L] as long[], aad)
+    s = ghashBlocks(table, s, cipherText)
+    s = ghashBlocks(table, s, lengthBlock(aad == null ? 0 : aad.length, cipherText.length))
+    return gctr(cipher, j0, blockToBytes(s))
+}
+
+byte[] counterZero(byte[] iv) {
+    if (iv == null || iv.length != 12) {
+        throw new IllegalArgumentException('GCM IV must be exactly 12 bytes')
     }
-    s = ghashBlocks(h, s, lengths)
-    byte[] want = gctr(key, j0, blockToBytes(s))
+    byte[] j0 = new byte[16]
+    for (int i = 0; i < 12; i++) { j0[i] = iv[i] }
+    j0[15] = (byte) 1
+    return j0
+}
+
+// THE CONTRACT, enforced rather than assumed
+//   key         exactly 16, 24 or 32 bytes (AES-128, -192, -256)
+//   iv          exactly 12 bytes; other IV lengths are deliberately unsupported
+//   tag         exactly 16 bytes; truncated tags are not supported
+//   plain/ct    non-null; empty is fine
+//   aad         null and empty both mean "no additional data"
+// gcmEncrypt throws IllegalArgumentException on any breach: that is a programming error.
+// gcmDecrypt throws for a bad key (the caller's own), but returns null for an IV,
+// ciphertext or tag of the wrong shape, because those come off the wire and a malformed
+// frame is a rejected frame, not a crash.
+void checkGcmKey(byte[] key) {
+    if (key == null || !(key.length in [16, 24, 32])) {
+        throw new IllegalArgumentException('AES key must be 16, 24 or 32 bytes')
+    }
+}
+
+// Returns [cipherText, 16-byte tag].
+List gcmEncrypt(byte[] key, byte[] iv, byte[] plain, byte[] aad) {
+    checkGcmKey(key)
+    if (plain == null) { throw new IllegalArgumentException('plaintext must not be null') }
+    byte[] j0 = counterZero(iv)
+    Cipher cipher = aesCipher(key)
+    List table = buildGhashTable(cipher.doFinal(new byte[16]))
+    byte[] cipherText = gctr(cipher, incr32(j0), plain)
+    return [cipherText, ghashTag(cipher, table, j0, aad, cipherText)]
+}
+
+// Returns the plaintext, or null when the input is malformed or the tag does not verify.
+// No plaintext is produced at all until the tag has verified. Every tag byte is examined
+// whatever the first one says, so the comparison does not stop early; that is not a proof
+// of constant-time execution in the Groovy interpreter.
+byte[] gcmDecrypt(byte[] key, byte[] iv, byte[] cipherText, byte[] aad, byte[] tag) {
+    checkGcmKey(key)
+    if (iv == null || iv.length != 12 || cipherText == null || tag == null || tag.length != 16) {
+        return null
+    }
+    byte[] j0 = counterZero(iv)
+    Cipher cipher = aesCipher(key)
+    List table = buildGhashTable(cipher.doFinal(new byte[16]))
+    byte[] want = ghashTag(cipher, table, j0, aad, cipherText)
 
     int diff = 0
-    for (int i = 0; i < 16; i++) diff |= (want[i] ^ tag[i])
-    if (diff != 0) return null
+    for (int i = 0; i < 16; i++) { diff |= (want[i] ^ tag[i]) }
+    if (diff != 0) { return null }
 
-    return gctr(key, incr32(j0), cipherText)
+    return gctr(cipher, incr32(j0), cipherText)
 }
 
-// ===================== Tuya 3.5 framing =====================
+// ===================== tuyaProtocol35 library, copied unchanged =====================
 
-// Tuya LAN protocol 3.5 framing, for the Hubitat Groovy sandbox.
-// Builds on TuyaGcm.groovy (hand-rolled AES-GCM; the sandbox blocks GCMParameterSpec).
+// Tuya LAN protocol 3.5 framing and session handshake, for the Hubitat Groovy sandbox.
+// Requires the tuyaGcm library: #include tuyalan.tuyaGcm
 //
-// Frame layout (the "6699" format):
-//   prefix(4)=00 00 66 99 | unknown(2) | seqno(4) | cmd(4) | length(4)
-//   | iv(12) | ciphertext | tag(16) | suffix(4)=00 00 99 66
-// length = ciphertext + 28 (iv 12 + tag 16)
-// GCM additional authenticated data = the 14 header bytes after the prefix.
+// WHAT CHANGED IN 3.5
+// Up to 3.4 a frame was AES-ECB with a plain checksum, which several Hubitat drivers
+// already speak. 3.5 replaced that with AES-GCM and added a three-frame handshake that
+// derives a per-connection session key, so every earlier driver stops at the door.
+//
+// FRAME LAYOUT (the "6699" format)
+//   prefix(4) = 00 00 66 99
+//   unknown(2) | seqno(4) | cmd(4) | length(4)      <- these 14 bytes are the GCM AAD
+//   iv(12) | ciphertext | tag(16)
+//   suffix(4) = 00 00 99 66
+// length counts the ciphertext plus 28 (the 12-byte IV and the 16-byte tag).
+// A received frame carries a 4-byte return code at the front of its plaintext.
+//
+// THE HANDSHAKE, in three frames
+//   1. Send cmd 3 holding a 16-byte local nonce, encrypted under the device's local key.
+//   2. The device answers with its own 16-byte nonce followed by
+//      HMAC-SHA256(local key, your nonce). Check that HMAC before going on: it is what
+//      proves you are talking to a device that holds the key, and not to something
+//      pretending.
+//   3. Send cmd 5 holding HMAC-SHA256(local key, the device's nonce).
+// From then on every frame uses the SESSION key from deriveSessionKey(), not the local
+// key. Sequence numbers continue upward across the handshake.
+//
+// A NOTE ON CONNECTIONS, learned the hard way
+// A Tuya device accepts ONE local connection. Hold it open between polls and the owner
+// is locked out of the Tuya app and the device reports offline in the cloud. Worse, a
+// driver that keeps a session across a socket error will cheerfully write into a dead
+// socket for ever, and the attributes simply freeze at their last plausible values while
+// the hub logs "Broken pipe". Reconnect per poll, drop the session on any socket error,
+// and release the socket when the reading is in. A fresh handshake costs about 1.9
+// seconds end to end, which is the price of not lying about the state of the device.
 
+
+// The largest whole frame, in bytes, accepted in either direction. 64 KB is a cautious
+// engineering limit, not a figure from Tuya: real status frames are a few hundred bytes.
+// It exists so that a corrupt or hostile length field can never make the driver allocate,
+// or wait for, more than this.
+@groovy.transform.Field
+static final int TUYA_MAX_FRAME = 65536
 
 // ---------- helpers ----------
 
@@ -546,9 +698,11 @@ byte[] concat(List parts) {
 }
 
 byte[] xorBytes(byte[] a, byte[] b) {
-    int n = Math.min(a.length, b.length)
-    byte[] o = new byte[n]
-    for (int i = 0; i < n; i++) { o[i] = (byte) (a[i] ^ b[i]) }
+    if (a == null || b == null || a.length != b.length) {
+        throw new IllegalArgumentException('xorBytes needs two arrays of the same length')
+    }
+    byte[] o = new byte[a.length]
+    for (int i = 0; i < a.length; i++) { o[i] = (byte) (a[i] ^ b[i]) }
     return o
 }
 
@@ -556,8 +710,8 @@ byte[] sha256(byte[] data) {
     return MessageDigest.getInstance('SHA-256').digest(data)
 }
 
-// HMAC-SHA256 built on MessageDigest: javax.crypto.Mac is not relied on here,
-// and SHA-256 is available in the sandbox.
+// HMAC-SHA256 written out on MessageDigest, because javax.crypto.Mac is not relied on
+// in the sandbox while SHA-256 is available.
 byte[] hmacSha256(byte[] key, byte[] message) {
     int blockSize = 64
     byte[] k = key
@@ -574,10 +728,57 @@ byte[] hmacSha256(byte[] key, byte[] message) {
     return sha256(concat([opad, inner]))
 }
 
+// Cryptographically secure random bytes, for frame IVs and the handshake nonce. There is
+// deliberately no fallback: if the secure generator fails, this throws and nothing is
+// sent. java.util.Random, a timestamp or a counter would each make the IVs predictable.
+byte[] tuyaRandomBytes(int n) {
+    if (n <= 0) { throw new IllegalArgumentException('tuyaRandomBytes needs a positive size') }
+    byte[] out = new byte[n]
+    new SecureRandom().nextBytes(out)
+    return out
+}
+
+void checkTuyaKey(byte[] key, String what) {
+    if (key == null || key.length != 16) {
+        throw new IllegalArgumentException("${what} must be exactly 16 bytes")
+    }
+}
+
+void checkTuyaNonce(byte[] nonce, String what) {
+    if (nonce == null || nonce.length != 16) {
+        throw new IllegalArgumentException("${what} must be exactly 16 bytes")
+    }
+}
+
+boolean hasTuyaPrefix(byte[] b, int off) {
+    return b[off] == (byte) 0x00 && b[off + 1] == (byte) 0x00 &&
+           b[off + 2] == (byte) 0x66 && b[off + 3] == (byte) 0x99
+}
+
+boolean hasTuyaSuffix(byte[] b, int end) {
+    return b[end - 4] == (byte) 0x00 && b[end - 3] == (byte) 0x00 &&
+           b[end - 2] == (byte) 0x99 && b[end - 1] == (byte) 0x66
+}
+
 // ---------- framing ----------
 
+// Builds a frame with a fresh secure random IV. This is the one a driver should call.
+byte[] packFrame(byte[] key, long seqno, int cmd, byte[] payload) {
+    return packFrame(key, seqno, cmd, payload, tuyaRandomBytes(12))
+}
+
+// The same, with the IV supplied, so that tests can pin it. A caller using this directly
+// owns the IV policy: a repeated IV under one key breaks GCM outright.
 byte[] packFrame(byte[] key, long seqno, int cmd, byte[] payload, byte[] iv) {
+    if (payload == null) { throw new IllegalArgumentException('payload must not be null') }
+    if (seqno < 0L || seqno > 0xFFFFFFFFL) {
+        throw new IllegalArgumentException('seqno must fit in an unsigned 32-bit field')
+    }
+    if (cmd < 0) { throw new IllegalArgumentException('cmd must not be negative') }
     long length = payload.length + 28L
+    if (22L + length > (long) TUYA_MAX_FRAME) {
+        throw new IllegalArgumentException("frame would exceed ${TUYA_MAX_FRAME} bytes")
+    }
     byte[] header = concat([
         [0x00, 0x00, 0x66, 0x99] as byte[],
         [0x00, 0x00] as byte[],
@@ -592,19 +793,23 @@ byte[] packFrame(byte[] key, long seqno, int cmd, byte[] payload, byte[] iv) {
     return concat([header, iv, cipherText, tag, [0x00, 0x00, 0x99, 0x66] as byte[]])
 }
 
-// Returns [seqno, cmd, retcode, payload] or null when the tag does not verify.
-// Received 6699 frames carry a 4-byte return code ahead of the payload.
+// Reads exactly one frame: the array must hold that frame and nothing else (a stream is
+// cut into frames by splitFrames first). Returns [seqno, cmd, retcode, payload], or null
+// when the frame is malformed or the tag does not verify. A null here means the bytes are
+// not from something holding the key: treat it as a failure, never as an empty reading.
+// Every length is checked in 64-bit arithmetic before anything is allocated.
+// A device's reply carries a 4-byte return code ahead of its payload. When the
+// plaintext is too short to hold one, retcode is null: no success is invented.
 List unpackFrame(byte[] key, byte[] frame) {
-    if (frame.length < 22) { return null }
-    if (frame[0] != (byte) 0x00 || frame[1] != (byte) 0x00 ||
-        frame[2] != (byte) 0x66 || frame[3] != (byte) 0x99) { return null }
+    if (frame == null || frame.length < 50 || frame.length > TUYA_MAX_FRAME) { return null }
+    if (!hasTuyaPrefix(frame, 0)) { return null }
+    long length = readBe32(frame, 14)
+    if (length < 28L || 22L + length != (long) frame.length) { return null }
+    if (!hasTuyaSuffix(frame, frame.length)) { return null }
 
     long seqno = readBe32(frame, 6)
     long cmd = readBe32(frame, 10)
-    long length = readBe32(frame, 14)
-
     int cipherLen = (int) (length - 28L)
-    if (cipherLen < 0 || 18 + (int) length + 4 > frame.length) { return null }
 
     byte[] aad = slice(frame, 4, 14)
     byte[] iv = slice(frame, 18, 12)
@@ -613,31 +818,71 @@ List unpackFrame(byte[] key, byte[] frame) {
 
     byte[] plain = gcmDecrypt(key, iv, cipherText, aad, tag)
     if (plain == null) { return null }
-    if (plain.length < 4) { return [seqno, cmd, 0L, plain] }
+    if (plain.length < 4) { return [seqno, cmd, null, plain] }
     long retcode = readBe32(plain, 0)
     return [seqno, cmd, retcode, slice(plain, 4, plain.length - 4)]
 }
 
-// ---------- session key ----------
+// TCP keeps no message boundaries: one callback can hold half a frame, or three. This
+// cuts the whole frames off the front of a receive buffer and returns
+// [List of frames, the incomplete tail], or null when the buffer cannot be the start of a
+// valid stream (a wrong prefix, an impossible length or a wrong suffix). On null, drop
+// the connection and the buffer: no attempt is made to resynchronise on garbage.
+// The tail is always shorter than TUYA_MAX_FRAME, so a buffer kept between callbacks
+// stays bounded however the data arrives.
+List splitFrames(byte[] buf) {
+    List frames = []
+    if (buf == null) { return [frames, new byte[0]] }
+    int off = 0
+    while (true) {
+        int avail = buf.length - off
+        int check = Math.min(4, avail)
+        byte[] prefix = [0x00, 0x00, 0x66, 0x99] as byte[]
+        for (int i = 0; i < check; i++) {
+            if (buf[off + i] != prefix[i]) { return null }
+        }
+        if (avail < 18) { break }
+        long length = readBe32(buf, off + 14)
+        if (length < 28L || 22L + length > (long) TUYA_MAX_FRAME) { return null }
+        int total = (int) (22L + length)
+        if (avail < total) { break }
+        if (!hasTuyaSuffix(buf, off + total)) { return null }
+        frames << slice(buf, off, total)
+        off += total
+    }
+    return [frames, slice(buf, off, buf.length - off)]
+}
 
-// 3.5 session key: AES-GCM encrypt (localNonce XOR remoteNonce) under the
-// device's local key, with iv = the first 12 bytes of the local nonce and no
-// AAD.  The 16-byte ciphertext is the session key; the tag is discarded.
+// ---------- session ----------
+
+// The session key: GCM-encrypt (localNonce XOR remoteNonce) under the device's local key
+// with the first 12 bytes of the local nonce as the IV and no AAD. The 16-byte
+// ciphertext IS the key; the tag is discarded.
 byte[] deriveSessionKey(byte[] realLocalKey, byte[] localNonce, byte[] remoteNonce) {
+    checkTuyaKey(realLocalKey, 'the local key')
+    checkTuyaNonce(localNonce, 'the local nonce')
+    checkTuyaNonce(remoteNonce, 'the remote nonce')
     byte[] iv = slice(localNonce, 0, 12)
     List enc = gcmEncrypt(realLocalKey, iv, xorBytes(localNonce, remoteNonce), null)
     return (byte[]) enc[0]
 }
 
-// Step 1 payload: the client nonce, sent as cmd 3 under the device local key.
-// Step 3 payload: HMAC-SHA256(local key, remote nonce), sent as cmd 5.
+// Step 3's payload, sent as cmd 5 under the device's local key.
 byte[] sessionStepThreePayload(byte[] realLocalKey, byte[] remoteNonce) {
+    checkTuyaKey(realLocalKey, 'the local key')
+    checkTuyaNonce(remoteNonce, 'the remote nonce')
     return hmacSha256(realLocalKey, remoteNonce)
 }
 
-// Verifies the device's step 2 reply and returns its nonce, or null on mismatch.
+// Checks the device's step 2 reply and returns its nonce, or null if it is not exactly
+// 48 bytes (a 16-byte nonce and a 32-byte HMAC) or the HMAC is wrong. Do not continue on
+// null. That check is the only thing standing between your driver and a device that does
+// not hold the key. Exactly 48 is what a kettle and a pool heat pump sent on every one
+// of 153 handshakes logged on 13 Dec 2026.
 byte[] sessionStepTwoRemoteNonce(byte[] realLocalKey, byte[] localNonce, byte[] stepTwoPayload) {
-    if (stepTwoPayload == null || stepTwoPayload.length < 48) { return null }
+    checkTuyaKey(realLocalKey, 'the local key')
+    checkTuyaNonce(localNonce, 'the local nonce')
+    if (stepTwoPayload == null || stepTwoPayload.length != 48) { return null }
     byte[] remoteNonce = slice(stepTwoPayload, 0, 16)
     byte[] expect = hmacSha256(realLocalKey, localNonce)
     int diff = 0

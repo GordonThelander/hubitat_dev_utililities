@@ -43,6 +43,14 @@ library(
 // seconds end to end, which is the price of not lying about the state of the device.
 
 import java.security.MessageDigest
+import java.security.SecureRandom
+
+// The largest whole frame, in bytes, accepted in either direction. 64 KB is a cautious
+// engineering limit, not a figure from Tuya: real status frames are a few hundred bytes.
+// It exists so that a corrupt or hostile length field can never make the driver allocate,
+// or wait for, more than this.
+@groovy.transform.Field
+static final int TUYA_MAX_FRAME = 65536
 
 // ---------- helpers ----------
 
@@ -80,9 +88,11 @@ byte[] concat(List parts) {
 }
 
 byte[] xorBytes(byte[] a, byte[] b) {
-    int n = Math.min(a.length, b.length)
-    byte[] o = new byte[n]
-    for (int i = 0; i < n; i++) { o[i] = (byte) (a[i] ^ b[i]) }
+    if (a == null || b == null || a.length != b.length) {
+        throw new IllegalArgumentException('xorBytes needs two arrays of the same length')
+    }
+    byte[] o = new byte[a.length]
+    for (int i = 0; i < a.length; i++) { o[i] = (byte) (a[i] ^ b[i]) }
     return o
 }
 
@@ -108,12 +118,57 @@ byte[] hmacSha256(byte[] key, byte[] message) {
     return sha256(concat([opad, inner]))
 }
 
+// Cryptographically secure random bytes, for frame IVs and the handshake nonce. There is
+// deliberately no fallback: if the secure generator fails, this throws and nothing is
+// sent. java.util.Random, a timestamp or a counter would each make the IVs predictable.
+byte[] tuyaRandomBytes(int n) {
+    if (n <= 0) { throw new IllegalArgumentException('tuyaRandomBytes needs a positive size') }
+    byte[] out = new byte[n]
+    new SecureRandom().nextBytes(out)
+    return out
+}
+
+void checkTuyaKey(byte[] key, String what) {
+    if (key == null || key.length != 16) {
+        throw new IllegalArgumentException("${what} must be exactly 16 bytes")
+    }
+}
+
+void checkTuyaNonce(byte[] nonce, String what) {
+    if (nonce == null || nonce.length != 16) {
+        throw new IllegalArgumentException("${what} must be exactly 16 bytes")
+    }
+}
+
+boolean hasTuyaPrefix(byte[] b, int off) {
+    return b[off] == (byte) 0x00 && b[off + 1] == (byte) 0x00 &&
+           b[off + 2] == (byte) 0x66 && b[off + 3] == (byte) 0x99
+}
+
+boolean hasTuyaSuffix(byte[] b, int end) {
+    return b[end - 4] == (byte) 0x00 && b[end - 3] == (byte) 0x00 &&
+           b[end - 2] == (byte) 0x99 && b[end - 1] == (byte) 0x66
+}
+
 // ---------- framing ----------
 
-// The IV is supplied rather than generated here so that tests can pin it. In a driver,
-// pass 12 fresh random bytes per frame: a repeated IV under one key breaks GCM outright.
+// Builds a frame with a fresh secure random IV. This is the one a driver should call.
+byte[] packFrame(byte[] key, long seqno, int cmd, byte[] payload) {
+    return packFrame(key, seqno, cmd, payload, tuyaRandomBytes(12))
+}
+
+// The same, with the IV supplied, so that tests can pin it. A caller using this directly
+// owns the IV policy: a repeated IV under one key breaks GCM outright.
 byte[] packFrame(byte[] key, long seqno, int cmd, byte[] payload, byte[] iv) {
+    if (payload == null) { throw new IllegalArgumentException('payload must not be null') }
+    if (seqno < 0L || seqno > 0xFFFFFFFFL) {
+        throw new IllegalArgumentException('seqno must fit in an unsigned 32-bit field')
+    }
+    if (cmd < 0) { throw new IllegalArgumentException('cmd must not be negative') }
     long length = payload.length + 28L
+    if (22L + length > (long) TUYA_MAX_FRAME) {
+        throw new IllegalArgumentException("frame would exceed ${TUYA_MAX_FRAME} bytes")
+    }
     byte[] header = concat([
         [0x00, 0x00, 0x66, 0x99] as byte[],
         [0x00, 0x00] as byte[],
@@ -128,20 +183,23 @@ byte[] packFrame(byte[] key, long seqno, int cmd, byte[] payload, byte[] iv) {
     return concat([header, iv, cipherText, tag, [0x00, 0x00, 0x99, 0x66] as byte[]])
 }
 
-// Returns [seqno, cmd, retcode, payload], or null when the frame is malformed or the tag
-// does not verify. A null here means the bytes are not from something holding the key:
-// treat it as a failure, never as an empty reading.
+// Reads exactly one frame: the array must hold that frame and nothing else (a stream is
+// cut into frames by splitFrames first). Returns [seqno, cmd, retcode, payload], or null
+// when the frame is malformed or the tag does not verify. A null here means the bytes are
+// not from something holding the key: treat it as a failure, never as an empty reading.
+// Every length is checked in 64-bit arithmetic before anything is allocated.
+// A device's reply carries a 4-byte return code ahead of its payload. When the
+// plaintext is too short to hold one, retcode is null: no success is invented.
 List unpackFrame(byte[] key, byte[] frame) {
-    if (frame.length < 22) { return null }
-    if (frame[0] != (byte) 0x00 || frame[1] != (byte) 0x00 ||
-        frame[2] != (byte) 0x66 || frame[3] != (byte) 0x99) { return null }
+    if (frame == null || frame.length < 50 || frame.length > TUYA_MAX_FRAME) { return null }
+    if (!hasTuyaPrefix(frame, 0)) { return null }
+    long length = readBe32(frame, 14)
+    if (length < 28L || 22L + length != (long) frame.length) { return null }
+    if (!hasTuyaSuffix(frame, frame.length)) { return null }
 
     long seqno = readBe32(frame, 6)
     long cmd = readBe32(frame, 10)
-    long length = readBe32(frame, 14)
-
     int cipherLen = (int) (length - 28L)
-    if (cipherLen < 0 || 18 + (int) length + 4 > frame.length) { return null }
 
     byte[] aad = slice(frame, 4, 14)
     byte[] iv = slice(frame, 18, 12)
@@ -150,9 +208,39 @@ List unpackFrame(byte[] key, byte[] frame) {
 
     byte[] plain = gcmDecrypt(key, iv, cipherText, aad, tag)
     if (plain == null) { return null }
-    if (plain.length < 4) { return [seqno, cmd, 0L, plain] }
+    if (plain.length < 4) { return [seqno, cmd, null, plain] }
     long retcode = readBe32(plain, 0)
     return [seqno, cmd, retcode, slice(plain, 4, plain.length - 4)]
+}
+
+// TCP keeps no message boundaries: one callback can hold half a frame, or three. This
+// cuts the whole frames off the front of a receive buffer and returns
+// [List of frames, the incomplete tail], or null when the buffer cannot be the start of a
+// valid stream (a wrong prefix, an impossible length or a wrong suffix). On null, drop
+// the connection and the buffer: no attempt is made to resynchronise on garbage.
+// The tail is always shorter than TUYA_MAX_FRAME, so a buffer kept between callbacks
+// stays bounded however the data arrives.
+List splitFrames(byte[] buf) {
+    List frames = []
+    if (buf == null) { return [frames, new byte[0]] }
+    int off = 0
+    while (true) {
+        int avail = buf.length - off
+        int check = Math.min(4, avail)
+        byte[] prefix = [0x00, 0x00, 0x66, 0x99] as byte[]
+        for (int i = 0; i < check; i++) {
+            if (buf[off + i] != prefix[i]) { return null }
+        }
+        if (avail < 18) { break }
+        long length = readBe32(buf, off + 14)
+        if (length < 28L || 22L + length > (long) TUYA_MAX_FRAME) { return null }
+        int total = (int) (22L + length)
+        if (avail < total) { break }
+        if (!hasTuyaSuffix(buf, off + total)) { return null }
+        frames << slice(buf, off, total)
+        off += total
+    }
+    return [frames, slice(buf, off, buf.length - off)]
 }
 
 // ---------- session ----------
@@ -161,6 +249,9 @@ List unpackFrame(byte[] key, byte[] frame) {
 // with the first 12 bytes of the local nonce as the IV and no AAD. The 16-byte
 // ciphertext IS the key; the tag is discarded.
 byte[] deriveSessionKey(byte[] realLocalKey, byte[] localNonce, byte[] remoteNonce) {
+    checkTuyaKey(realLocalKey, 'the local key')
+    checkTuyaNonce(localNonce, 'the local nonce')
+    checkTuyaNonce(remoteNonce, 'the remote nonce')
     byte[] iv = slice(localNonce, 0, 12)
     List enc = gcmEncrypt(realLocalKey, iv, xorBytes(localNonce, remoteNonce), null)
     return (byte[]) enc[0]
@@ -168,14 +259,20 @@ byte[] deriveSessionKey(byte[] realLocalKey, byte[] localNonce, byte[] remoteNon
 
 // Step 3's payload, sent as cmd 5 under the device's local key.
 byte[] sessionStepThreePayload(byte[] realLocalKey, byte[] remoteNonce) {
+    checkTuyaKey(realLocalKey, 'the local key')
+    checkTuyaNonce(remoteNonce, 'the remote nonce')
     return hmacSha256(realLocalKey, remoteNonce)
 }
 
-// Checks the device's step 2 reply and returns its nonce, or null if the HMAC is wrong.
-// Do not continue on null. That check is the only thing standing between your driver and
-// a device that does not hold the key.
+// Checks the device's step 2 reply and returns its nonce, or null if it is not exactly
+// 48 bytes (a 16-byte nonce and a 32-byte HMAC) or the HMAC is wrong. Do not continue on
+// null. That check is the only thing standing between your driver and a device that does
+// not hold the key. Exactly 48 is what a kettle and a pool heat pump sent on every one
+// of 153 handshakes logged on 13 Dec 2026.
 byte[] sessionStepTwoRemoteNonce(byte[] realLocalKey, byte[] localNonce, byte[] stepTwoPayload) {
-    if (stepTwoPayload == null || stepTwoPayload.length < 48) { return null }
+    checkTuyaKey(realLocalKey, 'the local key')
+    checkTuyaNonce(localNonce, 'the local nonce')
+    if (stepTwoPayload == null || stepTwoPayload.length != 48) { return null }
     byte[] remoteNonce = slice(stepTwoPayload, 0, 16)
     byte[] expect = hmacSha256(realLocalKey, localNonce)
     int diff = 0

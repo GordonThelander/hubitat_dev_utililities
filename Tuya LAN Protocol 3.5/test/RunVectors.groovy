@@ -74,6 +74,61 @@ def runSuite = { String path, String label ->
 
 runSuite('test/vectors.json', 'spec and edge cases')
 runSuite('test/vectors-random.json', 'random cases')
+runSuite('test/vectors-aes192.json', 'AES-192 cases')
+
+// --- the input contract: malformed arguments are refused, never half-used ---
+// Encrypt refuses with IllegalArgumentException (a caller's mistake). Decrypt refuses a
+// bad key the same way, but returns null for an IV, ciphertext or tag of the wrong shape,
+// because those arrive off the wire.
+int contractChecked = 0
+def check = { String what, boolean ok ->
+    contractChecked++
+    if (ok) { pass++ } else { fail++; println "FAIL contract: ${what}" }
+}
+def throwsIllegal = { Closure c ->
+    try { c(); return false } catch (IllegalArgumentException ignored) { return true }
+}
+def spec = new JsonSlurper().parse(new File('test/vectors.json')).find { it.pt && it.aad }
+byte[] sKey = hex(spec.key)
+byte[] sIv = hex(spec.iv)
+byte[] sPt = hex(spec.pt)
+byte[] sAad = hex(spec.aad)
+byte[] sCt = hex(spec.ct)
+byte[] sTag = hex(spec.tag)
+
+[null, new byte[0], new byte[15], new byte[17], new byte[31], new byte[33]].each { byte[] k ->
+    String n = k == null ? 'null' : "${k.length}-byte"
+    check("encrypt refuses a ${n} key", throwsIllegal { impl.gcmEncrypt(k, sIv, sPt, sAad) })
+    check("decrypt refuses a ${n} key", throwsIllegal { impl.gcmDecrypt(k, sIv, sCt, sAad, sTag) })
+}
+[null, new byte[0], new byte[11], new byte[13], new byte[16]].each { byte[] iv ->
+    String n = iv == null ? 'null' : "${iv.length}-byte"
+    check("encrypt refuses a ${n} IV", throwsIllegal { impl.gcmEncrypt(sKey, iv, sPt, sAad) })
+    check("decrypt returns null for a ${n} IV", impl.gcmDecrypt(sKey, iv, sCt, sAad, sTag) == null)
+}
+// A 17-byte tag whose first 16 bytes are right must still be refused: extra bytes are
+// not silently ignored, and a 15-byte prefix of the right tag is not accepted either.
+byte[] longTag = new byte[17]
+for (int i = 0; i < 16; i++) { longTag[i] = sTag[i] }
+byte[] shortTag = new byte[15]
+for (int i = 0; i < 15; i++) { shortTag[i] = sTag[i] }
+check('decrypt refuses a 17-byte tag', impl.gcmDecrypt(sKey, sIv, sCt, sAad, longTag) == null)
+check('decrypt refuses a 15-byte tag', impl.gcmDecrypt(sKey, sIv, sCt, sAad, shortTag) == null)
+check('decrypt refuses a null tag', impl.gcmDecrypt(sKey, sIv, sCt, sAad, null) == null)
+check('decrypt refuses a null ciphertext', impl.gcmDecrypt(sKey, sIv, null, sAad, sTag) == null)
+check('encrypt refuses a null plaintext', throwsIllegal { impl.gcmEncrypt(sKey, sIv, null, sAad) })
+check('null and empty AAD give the same tag',
+      toHex((byte[]) impl.gcmEncrypt(sKey, sIv, sPt, null)[1]) ==
+      toHex((byte[]) impl.gcmEncrypt(sKey, sIv, sPt, new byte[0])[1]))
+
+// Tampering with anything the tag covers, or using the wrong key, releases no plaintext.
+def flipped = { byte[] b, int at -> byte[] c = b.clone(); c[at] = (byte) (c[at] ^ 0x01); c }
+check('a flipped ciphertext bit is refused', impl.gcmDecrypt(sKey, sIv, flipped(sCt, sCt.length - 1), sAad, sTag) == null)
+check('a flipped AAD bit is refused', impl.gcmDecrypt(sKey, sIv, sCt, flipped(sAad, 0), sTag) == null)
+check('a flipped IV bit is refused', impl.gcmDecrypt(sKey, flipped(sIv, 11), sCt, sAad, sTag) == null)
+check('a flipped last tag bit is refused', impl.gcmDecrypt(sKey, sIv, sCt, sAad, flipped(sTag, 15)) == null)
+check('the wrong key is refused', impl.gcmDecrypt(flipped(sKey, 0), sIv, sCt, sAad, sTag) == null)
+println "input contract and tamper checks: ${contractChecked} run"
 
 // The table-driven GHASH must agree with the plain bit-by-bit multiply, block for block.
 // Speed is worthless if the two disagree, and a table can be wrong for only some inputs.

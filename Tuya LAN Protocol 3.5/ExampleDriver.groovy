@@ -50,6 +50,7 @@ private void clearSession() {
     state.stage = null
     state.sessionKey = null
     state.localNonce = null
+    state.rxBuffer = ''
 }
 
 void refresh() {
@@ -72,8 +73,7 @@ void refresh() {
 }
 
 void startHandshake() {
-    byte[] nonce = new byte[16]
-    new Random().nextBytes(nonce)
+    byte[] nonce = tuyaRandomBytes(16)   // secure random, never java.util.Random
     state.localNonce = toHex(nonce)
     state.stage = 'awaitStepTwo'
     sendFrame(localKeyBytes(), 3, nonce)
@@ -87,18 +87,32 @@ void handshakeTimedOut() {
 }
 
 private void sendFrame(byte[] key, int cmd, byte[] payload) {
-    byte[] iv = new byte[12]
-    new Random().nextBytes(iv)          // never reuse an IV under one key
     long seqno = (state.seqno ?: 0) + 1
     state.seqno = seqno
-    byte[] frame = packFrame(key, seqno, cmd, payload, iv)
+    byte[] frame = packFrame(key, seqno, cmd, payload)   // generates a fresh secure IV
     if (logEnable) { log.debug "Tuya: sending cmd ${cmd}, ${frame.length} bytes" }
     interfaces.rawSocket.sendMessage(toHex(frame))
 }
 
-// Hubitat hands every inbound chunk here, as hex.
+// Hubitat hands every inbound chunk here, as hex. TCP keeps no message boundaries, so a
+// chunk can hold part of a frame or several: splitFrames cuts off the whole ones and the
+// rest waits, never more than one frame's worth, for the next chunk.
 void parse(String hexMessage) {
-    byte[] frame = hexToBytes(hexMessage)
+    String hex = (state.rxBuffer ?: '') + (hexMessage ?: '')
+    List split = (hex ==~ /(?:[0-9a-fA-F]{2})*/) ? splitFrames(hexToBytes(hex)) : null
+    if (split == null) {
+        log.warn 'Tuya: the device sent something that is not a protocol 3.5 frame'
+        closeSocket()
+        return
+    }
+    state.rxBuffer = toHex((byte[]) split[1])
+    for (Object frame : (List) split[0]) {
+        if (state.stage == null) { return }   // an earlier frame in this chunk closed the socket
+        handleFrame((byte[]) frame)
+    }
+}
+
+private void handleFrame(byte[] frame) {
     byte[] key = state.stage == 'awaitStepTwo' ? localKeyBytes() : hexToBytes(state.sessionKey)
 
     List got = unpackFrame(key, frame)
